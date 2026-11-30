@@ -38,6 +38,14 @@ for i in range(len(APIBASEURLS)):
 def getAPIUrl(base_url, mode):
     return '{}/api?output=json&apikey={}&mode={}'.format(base_url, url_to_key_map[base_url], mode)
 
+def redact(text):
+    # The API key is part of the request URL, and requests puts that URL in its error messages
+    text = str(text)
+    for key in APIKEYS:
+        if key:
+            text = text.replace(key, '***')
+    return text
+
 def get_sec(time_str):
     h, m, s = time_str.split(':')
     return int(h) * 3600 + int(m) * 60 + int(s)
@@ -53,7 +61,7 @@ class CustomCollector(object):
                 server_stats = requests.get(server_stats_url).json()
                 elapsed = time.time() - start
                 logging.info("Request to %s returned in %s",
-                            server_stats_url, elapsed)
+                            redact(server_stats_url), elapsed)
                 dwn = GaugeMetricFamily(
                     'sabnzbd_download_bytes', 'SABnzbd Overall download metrics', labels=['period', 'sabnzbd_instance'])
                 dwn.add_metric(['total', base_url], server_stats['total'])
@@ -74,7 +82,7 @@ class CustomCollector(object):
                 queue_stats = requests.get(queue_stats_url).json()["queue"]
                 elapsed = time.time() - start
                 logging.info("Request to %s returned in %s",
-                            queue_stats_url, elapsed)
+                            redact(queue_stats_url), elapsed)
                 qsize = GaugeMetricFamily(
                     'sabnzbd_queue_size', 'SABnzbd Current Queue Length', labels=['sabnzbd_instance'])
                 qsize.add_metric([base_url], queue_stats['noofslots_total'])
@@ -104,7 +112,7 @@ class CustomCollector(object):
                     [base_url], get_binary_state(queue_stats['paused']))
                 yield paused
         except Exception as inst:
-            logging.error('Error getting stats: %s', inst)
+            logging.error('Error getting stats: %s', redact(inst))
 
 
 REGISTRY.register(CustomCollector())
