@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 
 import os
+import signal
 import sys
 import requests
 import threading
@@ -111,4 +112,6 @@ REGISTRY.register(CustomCollector())
 start_http_server(port=METRICS_PORT, addr=METRICS_ADDR)
 
 DE = threading.Event()
+# As PID 1 in a container the default SIGTERM action is ignored, so stop on it explicitly
+signal.signal(signal.SIGTERM, lambda signum, frame: DE.set())
 DE.wait()
