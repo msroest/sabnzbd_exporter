@@ -84,9 +84,13 @@ class CustomCollector(object):
                                             'server', 'period', 'sabnzbd_instance'])
                 for server, metrics in server_stats['servers'].items():
                     for metric, val in metrics.items():
-                        if metric != 'daily' and metric != 'articles_tried' and metric != 'articles_success':
-                            server_dwn.add_metric(
-                                [server, metric, base_url], val)
+                        # Newer SABnzbd returns per-day dicts (daily,
+                        # articles_tried, articles_success, articles_failed)
+                        # alongside the byte counters; only emit numbers.
+                        if isinstance(val, bool) or not isinstance(val, (int, float)):
+                            continue
+                        server_dwn.add_metric(
+                            [server, metric, base_url], val)
                 yield server_dwn
                 start = time.time()
                 queue_stats_url = getAPIUrl(base_url,'queue')
