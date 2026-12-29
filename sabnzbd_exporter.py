@@ -64,25 +64,48 @@ def get_sec(time_str):
 
 get_binary_state = lambda state: 1 if state else 0
 
+# Without a timeout, one hung SABnzbd instance blocks the whole scrape
+# (and therefore every other instance) indefinitely.
+REQUEST_TIMEOUT_SECONDS = 10
+
 class CustomCollector(object):
     def collect(self):
-        try:
-            for base_url in APIBASEURLS:
+        # Build each metric family once and add every instance's samples to
+        # it. Yielding a fresh family per instance repeats the HELP/TYPE
+        # lines in the exposition, which Prometheus rejects ("second HELP
+        # line for metric name ..."), breaking multi-instance scrapes.
+        dwn = GaugeMetricFamily(
+            'sabnzbd_download_bytes', 'SABnzbd Overall download metrics', labels=['period', 'sabnzbd_instance'])
+        server_dwn = GaugeMetricFamily('sabnzbd_server_download_bytes', 'SABnzbd per server download metrics', labels=[
+                                    'server', 'period', 'sabnzbd_instance'])
+        qsize = GaugeMetricFamily(
+            'sabnzbd_queue_size', 'SABnzbd Current Queue Length', labels=['sabnzbd_instance'])
+        drate = GaugeMetricFamily(
+            'sabnzbd_queue_download_rate_bytes_per_second', 'SABnzbd download rate', labels=['sabnzbd_instance'])
+        qremaining_bytes = GaugeMetricFamily(
+            'sabnzbd_queue_remaining_bytes', 'SABnzbd queue remaining size', labels=['sabnzbd_instance'])
+        qtotal_bytes = GaugeMetricFamily(
+            'sabnzbd_queue_total_size_bytes', 'SABnzbd queue total size', labels=['sabnzbd_instance'])
+        qremaining_time = GaugeMetricFamily(
+            'sabnzbd_queue_remaining_seconds', 'SABnzbd estimated time remaining', labels=['sabnzbd_instance'])
+        paused = GaugeMetricFamily(
+            'sabnzbd_paused', 'SABnzbd pause state', labels=['sabnzbd_instance'])
+
+        for base_url in APIBASEURLS:
+            # Isolate failures per instance: one unreachable SABnzbd must
+            # not suppress the metrics of the remaining instances.
+            try:
                 server_stats_url = getAPIUrl(base_url,'server_stats')
                 start = time.time()
-                server_stats = requests.get(server_stats_url).json()
+                server_stats = requests.get(
+                    server_stats_url, timeout=REQUEST_TIMEOUT_SECONDS).json()
                 elapsed = time.time() - start
                 logging.info("Request to %s returned in %s",
                             redact(server_stats_url), elapsed)
-                dwn = GaugeMetricFamily(
-                    'sabnzbd_download_bytes', 'SABnzbd Overall download metrics', labels=['period', 'sabnzbd_instance'])
                 dwn.add_metric(['total', base_url], server_stats['total'])
                 dwn.add_metric(['day', base_url], server_stats['day'])
                 dwn.add_metric(['week', base_url], server_stats['week'])
                 dwn.add_metric(['month', base_url], server_stats['month'])
-                yield dwn
-                server_dwn = GaugeMetricFamily('sabnzbd_server_download_bytes', 'SABnzbd per server download metrics', labels=[
-                                            'server', 'period', 'sabnzbd_instance'])
                 for server, metrics in server_stats['servers'].items():
                     for metric, val in metrics.items():
                         # Newer SABnzbd returns per-day dicts (daily,
@@ -92,49 +115,42 @@ class CustomCollector(object):
                             continue
                         server_dwn.add_metric(
                             [server, metric, base_url], val)
-                yield server_dwn
                 start = time.time()
                 queue_stats_url = getAPIUrl(base_url,'queue')
-                queue_stats = requests.get(queue_stats_url).json()["queue"]
+                queue_stats = requests.get(
+                    queue_stats_url, timeout=REQUEST_TIMEOUT_SECONDS).json()["queue"]
                 elapsed = time.time() - start
                 logging.info("Request to %s returned in %s",
                             redact(queue_stats_url), elapsed)
-                qsize = GaugeMetricFamily(
-                    'sabnzbd_queue_size', 'SABnzbd Current Queue Length', labels=['sabnzbd_instance'])
                 qsize.add_metric([base_url], queue_stats['noofslots_total'])
-                yield qsize
-                drate = GaugeMetricFamily(
-                    'sabnzbd_queue_download_rate_bytes_per_second', 'SABnzbd download rate', labels=['sabnzbd_instance'])
                 drate.add_metric([base_url], float(queue_stats['kbpersec'])*1024)
-                yield drate
-                qremaining_bytes = GaugeMetricFamily(
-                    'sabnzbd_queue_remaining_bytes', 'SABnzbd queue remaining size', labels=['sabnzbd_instance'])
                 qremaining_bytes.add_metric(
                     [base_url], float(queue_stats['mbleft'])*1024*1024)
-                yield qremaining_bytes
-                qtotal_bytes = GaugeMetricFamily(
-                    'sabnzbd_queue_total_size_bytes', 'SABnzbd queue total size', labels=['sabnzbd_instance'])
                 qtotal_bytes.add_metric(
                     [base_url], float(queue_stats['mb'])*1024*1024)
-                yield qtotal_bytes
-                qremaining_time = GaugeMetricFamily(
-                    'sabnzbd_queue_remaining_seconds', 'SABnzbd estimated time remaining', labels=['sabnzbd_instance'])
                 qremaining_time.add_metric(
                     [base_url], get_sec(queue_stats['timeleft']))
-                yield qremaining_time
-                paused = GaugeMetricFamily(
-                    'sabnzbd_paused', 'SABnzbd pause state', labels=['sabnzbd_instance'])
                 paused.add_metric (
                     [base_url], get_binary_state(queue_stats['paused']))
-                yield paused
-        except Exception as inst:
-            logging.error('Error getting stats: %s', redact(inst))
+            except Exception as inst:
+                logging.error('Error getting stats from %s: %s',
+                              base_url, redact(inst))
+
+        yield dwn
+        yield server_dwn
+        yield qsize
+        yield drate
+        yield qremaining_bytes
+        yield qtotal_bytes
+        yield qremaining_time
+        yield paused
 
 
-REGISTRY.register(CustomCollector())
-start_http_server(port=METRICS_PORT, addr=METRICS_ADDR)
+if __name__ == '__main__':
+    REGISTRY.register(CustomCollector())
+    start_http_server(port=METRICS_PORT, addr=METRICS_ADDR)
 
-DE = threading.Event()
-# As PID 1 in a container the default SIGTERM action is ignored, so stop on it explicitly
-signal.signal(signal.SIGTERM, lambda signum, frame: DE.set())
-DE.wait()
+    DE = threading.Event()
+    # As PID 1 in a container the default SIGTERM action is ignored, so stop on it explicitly
+    signal.signal(signal.SIGTERM, lambda signum, frame: DE.set())
+    DE.wait()
